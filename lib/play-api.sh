@@ -87,6 +87,14 @@ gk_play_api() {
     "$@"
 }
 
+# Wear / TV tracks use colons (e.g. wear:internal). Path segments must be percent-encoded.
+gk_play_track_path() {
+  local app_id="$1" edit="$2" track="$3"
+  local enc
+  enc="$(gk_urlencode "$track")"
+  printf '%s/edits/%s/tracks/%s' "$app_id" "$edit" "$enc"
+}
+
 # Verify the service account can call the Play Developer API for this package.
 # Prints a clear invite hint on 403 (common when using Firebase Admin SA before Play invite).
 gk_play_check_access() {
@@ -151,14 +159,22 @@ gk_play_latest_version_code() {
       codes="${codes}${vc}"$'\n'
     done < <(printf '%s' "$json" | jq -r '.bundles[]?.versionCode // empty' 2>/dev/null)
   fi
-  for track in internal alpha beta production; do
-    json="$(gk_play_api GET "${APP_ID}/edits/${edit}/tracks/${track}" "$token" 2>/dev/null || true)"
-    [ -n "$json" ] || continue
+  json="$(gk_play_api GET "${APP_ID}/edits/${edit}/tracks" "$token" 2>/dev/null || true)"
+  if [ -n "$json" ]; then
     while IFS= read -r vc; do
       [ -n "$vc" ] || continue
       codes="${codes}${vc}"$'\n'
-    done < <(printf '%s' "$json" | jq -r '.releases[]?.versionCodes[]? // empty' 2>/dev/null)
-  done
+    done < <(printf '%s' "$json" | jq -r '.tracks[]?.releases[]?.versionCodes[]? // empty' 2>/dev/null)
+  else
+    for track in internal alpha beta production wear:internal wear:qa wear:beta wear:production; do
+      json="$(gk_play_api GET "$(gk_play_track_path "$APP_ID" "$edit" "$track")" "$token" 2>/dev/null || true)"
+      [ -n "$json" ] || continue
+      while IFS= read -r vc; do
+        [ -n "$vc" ] || continue
+        codes="${codes}${vc}"$'\n'
+      done < <(printf '%s' "$json" | jq -r '.releases[]?.versionCodes[]? // empty' 2>/dev/null)
+    done
+  fi
   gk_play_edit_delete "$token" "$edit"
   [ -n "$codes" ] || return 1
   printf '%s' "$codes" | awk 'NF { if ($1+0 > max+0) max = $1 } END { if (max != "") print max }'
@@ -223,21 +239,66 @@ gk_play_upload_bundle() {
   rm -f "$tmp"
 }
 
+# PUT edits.tracks/{track} with HTTP status (for track-alias fallback on 404).
+_gk_play_track_put() {
+  local token="$1" edit="$2" track_name="$3" body="$4"
+  local tmp code path
+  path="$(gk_play_track_path "$APP_ID" "$edit" "$track_name")"
+  tmp="$(mktemp)"
+  code="$(curl -sS -o "$tmp" -w '%{http_code}' -X PUT "${PLAY_API_BASE}/${path}" \
+    -H "Authorization: Bearer ${token}" \
+    -H "Content-Type: application/json" \
+    -d "$body")"
+  if [ "$code" = "200" ]; then
+    cat "$tmp"
+    rm -f "$tmp"
+    return 0
+  fi
+  echo "Play tracks.update HTTP ${code} (track=${track_name}):" >&2
+  cat "$tmp" >&2
+  echo >&2
+  rm -f "$tmp"
+  return 1
+}
+
+gk_play_log_available_tracks() {
+  local token="$1" edit="$2"
+  local json names
+  json="$(gk_play_api GET "${APP_ID}/edits/${edit}/tracks" "$token" 2>/dev/null || true)"
+  [ -n "$json" ] || return 0
+  names="$(printf '%s' "$json" | jq -r '.tracks[]?.track // empty' 2>/dev/null | paste -sd, -)"
+  [ -n "$names" ] || return 0
+  echo "Play tracks visible in this edit: ${names}" >&2
+}
+
 # Assign uploaded versionCode(s) to a track (status completed by default).
 gk_play_track_assign() {
   local token="$1" edit="$2" track="$3" version_code="$4"
   local status="${5:-completed}"
   local notes_json="${6:-[]}"
   need jq
-  local body
-  body="$(jq -nc \
-    --arg track "$track" \
-    --arg status "$status" \
-    --argjson vc "$version_code" \
-    --argjson notes "$notes_json" \
-    '{track:$track, releases:[{versionCodes:[$vc|tostring], status:$status, releaseNotes:$notes}]}')"
-  gk_play_api PUT "${APP_ID}/edits/${edit}/tracks/${track}" "$token" \
-    -d "$body"
+  local body try_track path tmp code
+  local -a candidates=()
+  case "$track" in
+    wear:internal) candidates=("wear:internal" "wear:qa") ;;
+    wear:qa) candidates=("wear:qa" "wear:internal") ;;
+    *) candidates=("$track") ;;
+  esac
+  for try_track in "${candidates[@]}"; do
+    body="$(jq -nc \
+      --arg track "$try_track" \
+      --arg status "$status" \
+      --argjson vc "$version_code" \
+      --argjson notes "$notes_json" \
+      '{track:$track, releases:[{versionCodes:[$vc|tostring], status:$status, releaseNotes:$notes}]}')"
+    if _gk_play_track_put "$token" "$edit" "$try_track" "$body" >/dev/null; then
+      [ "$try_track" != "$track" ] && \
+        echo "Play track: using ${try_track} (requested ${track})" >&2
+      return 0
+    fi
+  done
+  gk_play_log_available_tracks "$token" "$edit"
+  return 1
 }
 
 # Commit a Play edit. On HTTP 400 about changesNotSentForReview, retries once with
