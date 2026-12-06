@@ -298,6 +298,11 @@ gk_play_track_assign() {
     fi
   done
   gk_play_log_available_tracks "$token" "$edit"
+  case "$track" in
+    wear:*)
+      echo "::error::Wear track '${track}' missing for ${APP_ID}. In Play Console open …/advanced-distribution?tab=releaseTypes → Ajouter un facteur de forme → Wear OS (creates wear:internal), then re-run." >&2
+      ;;
+  esac
   return 1
 }
 
